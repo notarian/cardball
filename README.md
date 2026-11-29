@@ -30,3 +30,11 @@ Next Batter, Finish Half-Inning, Auto-Play, Sim To End. Size -/+ buttons or Cmd/
 The information used here was obtained free of charge from and is copyrighted by Retrosheet.
 Interested parties may contact Retrosheet at 20 Sunset Rd., Newark, DE 19711.
 Team names and colors belong to their respective owners; this is a personal, non-commercial project.
+
+## A Casey Stengel story
+
+The best-known one is from 1919. Stengel was an outfielder who had just been traded from Brooklyn to Pittsburgh, and he came back to Ebbets Field as a visitor. The Brooklyn fans booed him loudly. As the story goes, he walked to the plate, doffed his cap in a courtly bow, and a sparrow flew out from under it. The crowd laughed, and the booing turned to cheering.
+
+Historians argue about whether it really happened, but Stengel never discouraged it, and he later became famous as a manager for his joking double-talk, which people called "Stengelese."
+
+It fits this project, because Stengel's Yankees won ten pennants in twelve years partly by platooning, using a lefty or righty hitter depending on who was pitching. The Advanced game's left/right cards come from the same idea, and it's one of the first things I'd add if you want to go beyond Basic.
