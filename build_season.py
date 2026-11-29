@@ -16,7 +16,7 @@ import os
 import sys
 from collections import Counter, defaultdict
 
-BAT = ["pa", "ab", "h", "d", "t", "hr", "w", "hbp", "k"]
+BAT = ["pa", "ab", "h", "d", "t", "hr", "w", "hbp", "k", "sb"]
 PIT = ["bfp", "h", "d", "t", "hr", "w", "hbp", "k", "ipouts", "er"]
 
 
@@ -32,6 +32,7 @@ def rows(path, year):
     with open(path, newline="", encoding="utf-8", errors="replace") as f:
         rd = csv.reader(f)
         head = next(rd)
+        rows.head = head
         gi = head.index("gid")
         si = head.index("stattype") if "stattype" in head else None
         for r in rd:
@@ -50,6 +51,13 @@ def pick(by_type, what):
 
 
 def main():
+    try:
+        run()
+    except KeyError as e:
+        sys.exit(f"Expected column {e} was not found. Columns in the file being read: {getattr(rows, 'head', '?')}")
+
+
+def run():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     year, folder = sys.argv[1], sys.argv[2]
@@ -66,20 +74,21 @@ def main():
 
     bt = defaultdict(lambda: defaultdict(Counter))
     for r in rows(paths["batting"], year):
-        c = bt[r["gametype"]][(r["team"], r["id"])]
+        c = bt[r.get("gametype", "")][(r["team"], r["id"])]
         c["g"] += 1
         for k in BAT:
-            c[k] += n(r["b_" + k])
-        if r["b_seq"] == "1":
+            c[k] += n(r.get("b_" + k))
+        if r.get("b_seq") == "1":
             c["starts"] += 1
-            c["lp"] += n(r["b_lp"])
+            c["lp"] += n(r.get("b_lp"))
     pt = defaultdict(lambda: defaultdict(Counter))
     for r in rows(paths["pitching"], year):
-        c = pt[r["gametype"]][(r["team"], r["id"])]
+        c = pt[r.get("gametype", "")][(r["team"], r["id"])]
         c["g"] += 1
-        c["gs"] += n(r["gs"])
+        gs = r.get("gs") or r.get("p_gs")      # some files lack a gs column: first pitcher used = starter
+        c["gs"] += n(gs) if gs not in (None, "") else int(r.get("p_seq") == "1")
         for k in PIT:
-            c[k] += n(r["p_" + k])
+            c[k] += n(r.get("p_" + k))
     bat, pit = pick(bt, "batting"), pick(pt, "pitching")
     if not bat or not pit:
         sys.exit(f"No {year} data found. Check the year and that these are Retrosheet's CSV files.")

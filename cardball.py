@@ -2,10 +2,12 @@
 """CardBall - a Strat-O-Matic-style baseball sim. Real MLB teams; fictional players, or real players from Retrosheet data (see build_season.py).
 Run:  python3 cardball.py     (needs only Python 3 with tkinter)
 
-How a plate appearance works (the card-game way):
-  1. Roll a d20: 1-10 -> the BATTER's card is used, 11-20 -> the PITCHER's card.
-  2. Roll two d6 to pick one of 36 slots on that card -> the outcome.
-  3. Base runners advance with some dice-driven randomness.
+How a plate appearance works (Strat-O-Matic Basic game):
+  1. Roll three d6. The WHITE die picks the card and column: 1-3 = batter's card columns 1-3,
+     4-6 = pitcher's card columns 4-6.
+  2. The two RED dice are added (2-12) to pick the row. Rare totals (2, 12) come up rarely, 7 often.
+  3. Some cells are "splits" (e.g. HR 1-6 / 2B 7-20): roll the d20 to pick the result.
+  4. Runners advance by the card's asterisks, running ratings (d20) and the fly ball / ground ball A-B-C rules.
 """
 import glob
 import json
@@ -40,31 +42,95 @@ FIRST = ["Jack", "Miguel", "Tommy", "Duke", "Hank", "Rafael", "Chuck", "Dmitri",
 LAST = ["Boudreaux", "Kowalski", "Fitzgerald", "Okafor", "Delgado", "Pemberton", "Nakamura",
         "Brannigan", "Oyelaran", "Castellano", "Hargrove", "Vasquez", "Lindqvist", "Mahoney",
         "Tran", "Rutherford", "Abernathy", "Santoro", "Jablonski", "McBride", "Quigley", "Sorensen"]
-HIT_OUTCOMES = ["K", "BB", "HR", "3B", "2B", "1B"]
-TEXT = {"K": "strikes out", "BB": "draws a walk", "HR": "HOMERS!", "3B": "triples",
-        "2B": "doubles", "1B": "singles", "GO": "grounds out", "FO": "flies out"}
+WAYS = [1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1]          # chances (of 36) for dice totals 2..12
+GB_POS, GB_W = ["ss", "2b", "3b", "1b", "p", "c"], [31, 25, 20, 17, 5, 2]
+POSNAME = {"ss": "shortstop", "2b": "second base", "3b": "third base", "1b": "first base", "p": "the pitcher",
+           "c": "the catcher", "lf": "left field", "cf": "center field", "rf": "right field"}
+# ground ball result codes by occupied bases, for gb A / B / C with the infield back (see rulebook chart)
+GB_TABLE = {(): (1, 1, 1), (1,): (2, 4, 3), (2,): (6, 6, 3), (3,): (5, 5, 3),
+            (1, 2): (2, 4, 3), (1, 3): (2, 4, 3), (2, 3): (5, 5, 3), (1, 2, 3): (2, 4, 3)}
+OUT_COLORS = {"K": "#b0b0b0", "BB": "#6bb7e8", "HR": "#e55b5b", "3B": "#f0a04b", "2B": "#e8c84a",
+              "1B": "#7fd06b", "GB": "#d9c3a0", "FB": "#d9c3a0", "LO": "#d9c3a0", "PO": "#d9c3a0"}
+
+
+def label(o):
+    """Short text for a card result: HR, 1B*, gb(ss)A, fb(cf)B ..."""
+    if o[0] in ("1B", "2B"):
+        return o[0] + "*" * o[1]
+    if o[0] in ("GB", "FB"):
+        return f"{o[0].lower()}({o[1]}){o[2]}"
+    return o[0]
+
+
+def _targets(rates, rng):
+    """Chances (out of 108 per card) wanted for each distinct card result."""
+    t = {k: rates[k] * 108 for k in ("K", "BB", "HR", "3B", "2B", "1B")}
+    rest = max(108 - sum(t.values()), 0)                 # balls in play that are outs
+    gb, fb = rest * .46, rest * .36
+    ents = [(("K",), t["K"]), (("BB",), t["BB"]), (("HR",), t["HR"]), (("3B",), t["3B"]),
+            (("2B", 2), t["2B"] * .3), (("2B", 0), t["2B"] * .7),
+            (("1B", 2), t["1B"] * .15), (("1B", 1), t["1B"] * .35), (("1B", 0), t["1B"] * .5),
+            (("LO",), rest * .10), (("PO",), rest * .08)]
+    for letter, share in zip("ABC", (.5, .3, .2)):
+        p1 = rng.choices(GB_POS, GB_W)[0]
+        rest_pos = [(p, w) for p, w in zip(GB_POS, GB_W) if p != p1]
+        p2 = rng.choices([p for p, _ in rest_pos], [w for _, w in rest_pos])[0]
+        ents += [(("GB", p1, letter), gb * share * .6), (("GB", p2, letter), gb * share * .4)]
+    for letter, share in zip("ABC", (.25, .40, .35)):
+        p1, p2 = rng.sample(["lf", "cf", "rf"], 2)
+        ents += [(("FB", p1, letter), fb * share * .5), (("FB", p2, letter), fb * share * .5)]
+    return [e for e in ents if e[1] > 0.02]
 
 
 def make_card(rates, rng=None):
-    """Build a 36-slot card from outcome rates; remaining slots are outs (GO/FO).
-    With rng (real-player mode) slot counts are rounded stochastically, so rates average out correctly."""
-    card = []
-    for k in HIT_OUTCOMES:
-        x = rates[k] * 36
-        n = round(x) if rng is None else int(x) + (rng.random() < x - int(x))
-        card += [k] * max(0, n)
-    r = rng or random
-    while len(card) > 36:
-        card.remove(max(("K", "1B", "BB"), key=card.count))
-    while len(card) < 36:
-        card.append("GO" if r.random() < 0.5 else "FO")
-    r.shuffle(card)
+    """Build a card: 3 columns x 11 rows (dice totals 2-12). card[col][row] is a list of
+    (result, lo, hi) d20 ranges -- one entry normally, two for a split. A cell's weight is its number
+    of 2d6 chances (1 for a 2 or 12 ... 6 for a 7), divided into 20ths by the d20, so result frequencies
+    match `rates`. Rare results land on rare totals, common outs on 6-8, as on real cards."""
+    rng = rng or random
+    cells = [(c, r) for c in range(3) for r in range(11)]
+    rng.shuffle(cells)
+    cells.sort(key=lambda cr: WAYS[cr[1]])
+    ents = sorted(_targets(rates, rng), key=lambda e: e[1])
+    parts = {cr: [] for cr in cells}
+    ci = used = 0
+    for out, need in ents:
+        while need > 1e-9 and ci < len(cells):
+            sw = WAYS[cells[ci][1]] / 20
+            n = min(20 - used, round(need / sw))
+            if n <= 0:
+                break
+            parts[cells[ci]].append([out, n])
+            need -= n * sw
+            used += n
+            if used == 20:
+                ci, used = ci + 1, 0
+    while ci < len(cells):                                # rounding leftovers go to the most common result
+        parts[cells[ci]].append([ents[-1][0], 20 - used])
+        ci, used = ci + 1, 0
+    card = [[None] * 11 for _ in range(3)]
+    for (c, r), p in parts.items():
+        merged = []
+        for out, n in p:
+            if merged and merged[-1][0] == out:
+                merged[-1][1] += n
+            else:
+                merged.append([out, n])
+        while len(merged) > 2:                            # real cards split at most two ways
+            merged.sort(key=lambda x: x[1])
+            merged[-1][1] += merged.pop(0)[1]
+        cum, cell = 0, []
+        for out, n in merged:
+            cell.append((out, cum + 1, cum + n))
+            cum += n
+        card[c][r] = cell
     return card
 
 
 class Player:
-    def __init__(self, name, card, pitcher=False, info=""):
+    def __init__(self, name, card, pitcher=False, info="", run=None):
         self.name, self.card, self.pitcher, self.info = name, card, pitcher, info
+        self.run = run if run is not None else random.randint(8, 17)   # running rating, 8 (slow) - 17 (fast)
         self.reset()
 
     def reset(self):
@@ -142,34 +208,32 @@ class Game:
         self.spot[b] = (self.spot[b] + 1) % 9
         self.bf[f] += 1
 
-        d20 = random.randint(1, 20)
-        d1, d2 = random.randint(1, 6), random.randint(1, 6)
-        use_bat = d20 <= 10
-        card = (batter if use_bat else cur).card
-        res = card[(d1 - 1) * 6 + (d2 - 1)]
-        self.last_roll = (f"d20={d20} -> {'batter' if use_bat else 'pitcher'} card | "
-                          f"2d6={d1}+{d2} -> {res}")
-        self.last = {"d20": d20, "d1": d1, "d2": d2, "use_bat": use_bat, "res": res,
-                     "idx": (d1 - 1) * 6 + (d2 - 1), "batter": batter, "pitcher": cur, "bt": b}
-        runs, desc = self.resolve(res, batter)
-        batter.rbi += runs if desc != "dp" else 0
-        if res != "BB":
+        w, r1, r2 = (random.randint(1, 6) for _ in range(3))      # white die, two red dice
+        use_bat, col, row = w <= 3, (w - 1) % 3, r1 + r2 - 2
+        cell = (batter if use_bat else cur).card[col][row]
+        d20 = random.randint(1, 20) if len(cell) > 1 else None   # the d20 only resolves splits
+        out = next(o for o, lo, hi in cell if d20 is None or lo <= d20 <= hi)
+        runs, text = self.resolve(out, batter)
+        code = out[0]
+        if code != "BB":
             batter.ab += 1
-        if res in ("1B", "2B", "3B", "HR"):
+        if code in ("1B", "2B", "3B", "HR"):
             batter.h += 1
             self.hits[b] += 1
-        if res == "HR":
-            batter.hr += 1
-        if res == "BB":
-            batter.bb += 1
-        if res == "K":
-            batter.k += 1
+        batter.hr += code == "HR"
+        batter.bb += code == "BB"
+        batter.k += code == "K"
+        if "double play" not in text:
+            batter.rbi += runs
         self.line[b][-1] += runs
         self.pruns[f] += runs
-        txt = "grounds into a double play" if desc == "dp" else TEXT[res]
-        log.append(f"{batter.name} {txt}." + (f"  {runs} run{'s' if runs > 1 else ''} score." if runs else ""))
+        line = f"{batter.name} {text}." + (f"  {runs} run{'s' if runs > 1 else ''} score." if runs else "")
+        self.last = {"w": w, "r1": r1, "r2": r2, "d20": d20, "use_bat": use_bat, "col": col, "row": row,
+                     "out": out, "batter": batter, "pitcher": cur, "bt": b, "text": line}
+        self.last_roll = (f"{w}-{r1 + r2}: white {w}, red {r1}+{r2}" + (f", d20 {d20}" if d20 else "")
+                          + f"  ->  {label(out)}")
+        log.append(line)
 
-        # walk-off
         if (not self.top and self.inning >= 9 and self.runs(1) > self.runs(0)):
             self.over = True
             log.append(f"*** FINAL: {self.t[1]['nick']} win on a walk-off! ***")
@@ -201,76 +265,84 @@ class Game:
         else:
             log.append(f"=== {'Top' if self.top else 'Bottom'} of inning {self.inning} ===")
 
-    def resolve(self, res, batter):
-        bs, new, runs, R = self.bases, [None] * 3, 0, random.random
-        if res == "HR":
-            runs = 1 + sum(x is not None for x in bs)
-        elif res == "3B":
-            runs = sum(x is not None for x in bs)
-            new[2] = batter
-        elif res == "2B":
-            runs = (bs[1] is not None) + (bs[2] is not None)
-            if bs[0]:
-                if R() < .4:
-                    runs += 1
-                else:
-                    new[2] = bs[0]
-            new[1] = batter
-        elif res == "1B":
-            runs = bs[2] is not None
-            if bs[1]:
-                if R() < .6:
-                    runs += 1
-                else:
-                    new[2] = bs[1]
-            if bs[0]:
-                if new[2] is None and R() < .25:
-                    new[2] = bs[0]
-                else:
-                    new[1] = bs[0]
-            new[0] = batter
-        elif res == "BB":
-            new = list(bs)
+    def resolve(self, out, batter):
+        """Apply one card result to the bases and outs. Returns (runs, description)."""
+        code, bs = out[0], self.bases
+        new, runs, txt = [None] * 3, 0, ""
+        if code == "HR":
+            runs, txt = 1 + sum(x is not None for x in bs), "homers"
+        elif code in ("1B", "2B", "3B"):
+            stars = out[1] if code != "3B" else 0
+            adv = {"1B": 2 if stars == 2 else 1, "2B": 2, "3B": 3}[code]   # ** = two bases on a single
+            txt = {"1B": "singles", "2B": "doubles", "3B": "triples"}[code]
+            runners = list(bs)
+            lead = max((i + 1 for i in range(3) if bs[i]), default=0)
+            if code != "3B" and stars == 0 and lead and lead + adv <= 3:   # no asterisk: may send the lead runner
+                runner = bs[lead - 1]
+                rating = min(20, runner.run + (2 if self.outs == 2 else 0))
+                if rating >= (12 if lead + adv == 3 else 15):               # manager only goes with decent odds
+                    d = random.randint(1, 20)
+                    if d <= rating:
+                        adv += 1
+                        txt += f" ({runner.name} takes the extra base, d20 {d} <= {rating})"
+                    else:
+                        runners[lead - 1] = None
+                        self.outs += 1
+                        txt += f" ({runner.name} thrown out trying for the extra base, d20 {d} > {rating})"
+            for i in (2, 1, 0):
+                if runners[i]:
+                    dest = i + 1 + adv
+                    if dest >= 4:
+                        runs += 1
+                    else:
+                        new[dest - 1] = runners[i]
+            new[{"1B": 0, "2B": 1, "3B": 2}[code]] = batter
+            if self.outs >= 3:
+                runs = 0
+        elif code == "BB":
+            txt, new = "draws a walk", list(bs)
             if bs[0]:
                 if bs[1]:
                     runs += bs[2] is not None
                     new[2] = bs[1]
                 new[1] = bs[0]
             new[0] = batter
-        elif res == "K":
+        elif code in ("K", "LO", "PO"):
             self.outs += 1
             new = list(bs)
-        elif res == "GO":
-            if bs[0] and self.outs < 2 and R() < .55:
-                self.outs += 2
-                if self.outs < 3:
-                    runs = bs[2] is not None
-                    new[2] = bs[1]
-                self.bases = new
-                return int(runs), "dp"
+            txt = {"K": "strikes out", "LO": "lines out", "PO": "pops out"}[code]
+        elif code == "FB":                      # A: all runners advance, B: runner on 3rd scores, C: nobody moves
             self.outs += 1
-            new = list(bs)
+            new, txt = list(bs), f"flies out to {POSNAME[out[1]]}"
             if self.outs < 3:
-                if bs[0]:
-                    new[0] = None
-                    if bs[1]:
-                        runs += bs[2] is not None
-                        new[2] = bs[1]
-                    new[1] = bs[0]
-                elif bs[2] and R() < .6:
-                    runs, new[2] = 1, None
-                elif bs[1] and not bs[2] and R() < .4:
-                    new[2], new[1] = bs[1], None
-        elif res == "FO":
-            self.outs += 1
-            new = list(bs)
-            if self.outs < 3:
-                if bs[2] and R() < .65:
-                    runs, new[2] = 1, None
-                elif bs[1] and not bs[2] and R() < .2:
-                    new[2], new[1] = bs[1], None
+                if out[2] == "A":
+                    runs, new = bs[2] is not None, [None, bs[0], bs[1]]
+                elif out[2] == "B" and bs[2]:
+                    runs, new = 1, [bs[0], bs[1], None]
+                    txt += " (sacrifice fly)"
+        elif code == "GB":
+            pos = out[1]
+            new, txt = list(bs), f"grounds out to {POSNAME[pos]}"
+            if self.outs == 2:
+                self.outs = 3
+            else:
+                rc = GB_TABLE[tuple(i + 1 for i in range(3) if bs[i])]["ABC".index(out[2])]
+                self.outs += 2 if rc == 2 else 1
+                if rc == 2:
+                    txt = f"grounds into a double play ({pos})"
+                    if self.outs < 3:
+                        runs, new = bs[2] is not None, [None, None, bs[1]]
+                elif rc == 4:
+                    txt = f"reaches on a fielder's choice ({pos})"
+                    if self.outs < 3:
+                        runs, new = bs[2] is not None, [batter, None, bs[1]]
+                elif rc == 3 or (rc == 5 and pos in ("2b", "ss")):
+                    if self.outs < 3:
+                        runs, new = bs[2] is not None, [None, bs[0], bs[1]]
+                elif rc == 6 and pos in ("1b", "2b") and self.outs < 3:
+                    new = [None, None, bs[1]]
         self.bases = new
-        return int(runs), ""
+        return int(runs), txt
 
 
 # ----------------------------------------------------------------------------- real seasons
@@ -308,7 +380,8 @@ def _real_player(p, league, pitcher):
         info = f"{p['er'] * 27 / max(p['ipouts'], 1):.2f} ERA"
     else:
         info = f"{p['h'] / max(p['ab'], 1):.3f}".lstrip("0") + f", {p['hr']} HR"
-    return Player(p["name"], card, pitcher, info)
+    run = 8 if pitcher else 8 + min(9, (p.get("sb", 0) + 4 * p["t"]) // 6)   # speed from steals + triples
+    return Player(p["name"], card, pitcher, info, run)
 
 
 def load_season(path):
@@ -472,7 +545,7 @@ class App:
         self.style.configure("TButton", padding=int(3 * s))
         self.root.option_add("*TCombobox*Listbox.font", self.f_ui)
         self.canvas.config(width=int(250 * s), height=int(250 * s))
-        self.cards.config(width=int(420 * s), height=int(350 * s))
+        self.cards.config(width=int(436 * s), height=int(445 * s))
         self.matchup.config(wraplength=int(250 * s))
         self.roll.config(wraplength=int(250 * s))
         self.speed.config(length=int(120 * s), width=int(14 * s), sliderlength=int(24 * s))
@@ -610,72 +683,77 @@ class App:
                           fill="red" if i < self.game.outs else "#222", outline="white")
         c.create_text(60 * s, 40 * s, text="OUTS", fill="white", font=self.F(8))
 
-    def die(self, c, x, y, v, size=46):
+    def die(self, c, x, y, v, fill="white", pip="black", size=46):
         s = self.s
         x, y, size = x * s, y * s, size * s
-        c.create_rectangle(x, y, x + size, y + size, fill="white", outline="black", width=max(1, int(2 * s)))
+        c.create_rectangle(x, y, x + size, y + size, fill=fill, outline="black", width=max(1, int(2 * s)))
         for px, py in self.PIPS[v]:
             cx, cy = x + size * (0.25 + 0.25 * px), y + size * (0.25 + 0.25 * py)
             r = 4 * s
-            c.create_oval(cx - r, cy - r, cx + r, cy + r, fill="black")
+            c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=pip, outline=pip)
 
-    def grid(self, c, x0, y0, player, title, used, hit, team):
+    def card_grid(self, c, x0, y0, player, title, cols, used, team, hit):
+        """Draw a 3-column x 11-row card. hit = (col, row) of the rolled cell on the card that was used."""
         s = self.s
-        X, Y, cell = x0 * s, y0 * s, 28 * s
+        X, Y, cw, ch = x0 * s, y0 * s, 58 * s, 24 * s
         fg = ctext(team["c1"], team["c2"])
-        c.create_rectangle(X, Y - 36 * s, X + 6 * cell, Y - 3 * s, fill=team["c1"] if used else "#33403a",
+        c.create_rectangle(X - 18 * s, Y, X + 3 * cw, Y + 28 * s, fill=team["c1"] if used else "#33403a",
                            outline=team["c2"] if used else "#33403a", width=max(1, int(2 * s)))
-        c.create_text(X + 5 * s, Y - 26 * s, anchor="w", text=f"{title} \u00b7 {team['nick']}",
-                      fill=fg if used else "#8a8a8a", font=self.F(9, True))
-        c.create_text(X + 5 * s, Y - 12 * s, anchor="w", text=player.name + ("  \u25c0 USED" if used else ""),
-                      fill=fg if used else "#8a8a8a", font=self.F(9))
-        for i in range(6):   # headers: rows = first d6, columns = second d6
-            c.create_text(X - 9 * s, Y + i * cell + cell / 2, text=str(i + 1), fill="#aaa", font=self.F(8))
-            c.create_text(X + i * cell + cell / 2, Y + 6 * cell + 8 * s, text=str(i + 1), fill="#aaa", font=self.F(8))
-        for i, res in enumerate(player.card):
-            r, col = divmod(i, 6)
-            x, y = X + col * cell, Y + r * cell
-            c.create_rectangle(x, y, x + cell, y + cell, fill=self.COLORS[res] if used else "#3a4a40",
-                               outline="#1d2b22")
-            c.create_text(x + cell / 2, y + cell / 2, text=res, font=self.F(9, True),
-                          fill="black" if used else "#7d8c82")
-        if used and hit is not None:
-            r, col = divmod(hit, 6)
-            x, y = X + col * cell, Y + r * cell
-            c.create_rectangle(x, y, x + cell, y + cell, outline="#ff1744", width=max(2, int(4 * s)))
+        c.create_text(X - 12 * s, Y + 8 * s, anchor="w", text=f"{title} \u00b7 {team['nick']}",
+                      fill=fg if used else "#8a8a8a", font=self.F(8, True))
+        c.create_text(X - 12 * s, Y + 20 * s, anchor="w", text=player.name,
+                      fill=fg if used else "#8a8a8a", font=self.F(8))
+        top = Y + 44 * s
+        for j, n in enumerate(cols):
+            c.create_text(X + j * cw + cw / 2, Y + 36 * s, text=str(n), font=self.F(9, True),
+                          fill="#f2c94c" if hit and hit[0] == j else "#aaa")
+        for r in range(11):
+            c.create_text(X - 9 * s, top + r * ch + ch / 2, text=str(r + 2), fill="#aaa", font=self.F(8))
+            for j in range(3):
+                cell = player.card[j][r]
+                x, yy, h = X + j * cw, top + r * ch, ch / len(cell)
+                for k, (o, lo, hi) in enumerate(cell):
+                    c.create_rectangle(x, yy + k * h, x + cw, yy + (k + 1) * h, outline="#1d2b22",
+                                       fill=OUT_COLORS[o[0]] if used else "#3a4a40")
+                    c.create_text(x + cw / 2, yy + k * h + h / 2, fill="black" if used else "#7d8c82",
+                                  text=label(o) + (f" {lo}-{hi}" if len(cell) > 1 else ""),
+                                  font=self.F(7 if len(cell) > 1 else 8, True))
+        if used and hit:
+            x, yy = X + hit[0] * cw, top + hit[1] * ch
+            c.create_rectangle(x, yy, x + cw, yy + ch, outline="#ff1744", width=max(2, int(3 * s)))
 
     def draw_card(self):
         c, g, s = self.cards, self.game, self.s
         c.delete("all")
         last = g.last
         if last:
-            batter, pitcher = last["batter"], last["pitcher"]
+            batter, pitcher, bt = last["batter"], last["pitcher"], last["bt"]
         else:
-            b, f = g.bat, 1 - g.bat
-            batter, pitcher = g.t[b]["lineup"][g.spot[b]], g.pit[f]
-        cx, cy = 40 * s, 36 * s
-        pts = [(cx + 28 * s * math.cos(math.radians(60 * k + 30)), cy + 28 * s * math.sin(math.radians(60 * k + 30)))
+            bt = g.bat
+            batter, pitcher = g.t[bt]["lineup"][g.spot[bt]], g.pit[1 - bt]
+        self.die(c, 10, 8, last["w"] if last else 1)
+        self.die(c, 66, 8, last["r1"] if last else 1, "#c62828", "white")
+        self.die(c, 122, 8, last["r2"] if last else 1, "#c62828", "white")
+        cx, cy = 205 * s, 31 * s
+        pts = [(cx + 26 * s * math.cos(math.radians(60 * k + 30)), cy + 26 * s * math.sin(math.radians(60 * k + 30)))
                for k in range(6)]
         c.create_polygon(pts, fill="#7e57c2", outline="white", width=max(1, int(2 * s)))
-        c.create_text(cx, cy, text=str(last["d20"]) if last else "d20", fill="white", font=self.F(16, True))
-        self.die(c, 100, 13, last["d1"] if last else 1)
-        self.die(c, 156, 13, last["d2"] if last else 1)
+        c.create_text(cx, cy, fill="white", font=self.F(14, True), text=str(last["d20"]) if last and last["d20"] else "d20")
         if last:
-            who = "BATTER" if last["use_bat"] else "PITCHER"
-            c.create_text(215 * s, 22 * s, anchor="w", fill="white", font=self.F(10, True),
-                          text=f"d20 = {last['d20']}  \u2192  {who} card")
-            c.create_text(215 * s, 42 * s, anchor="w", fill="#f2c94c", font=self.F(10),
-                          text=f"2d6 = {last['d1']} + {last['d2']}  (row {last['d1']}, col {last['d2']})")
+            lines = [f"white {last['w']} \u2192 {'batter' if last['use_bat'] else 'pitcher'} col {last['w']}",
+                     f"red {last['r1']}+{last['r2']} = {last['r1'] + last['r2']} \u2192 row {last['r1'] + last['r2']}",
+                     f"d20 = {last['d20']}" if last["d20"] else "no split, no d20"]
         else:
-            c.create_text(215 * s, 32 * s, anchor="w", fill="#ccc", font=self.F(10), text="Click Next Batter to roll")
-        hit = last["idx"] if last else None
-        use_bat = last["use_bat"] if last else None
-        bt = last["bt"] if last else g.bat
-        self.grid(c, 24, 110, batter, "BATTER", use_bat is True, hit, g.t[bt])
-        self.grid(c, 228, 110, pitcher, "PITCHER", use_bat is False, hit, g.t[1 - bt])
-        c.create_text(210 * s, 336 * s, fill="white", font=self.F(11, True),
-                      text=f"{last['batter'].name}: {TEXT[last['res']]}" if last else
-                      "Rows = first d6, columns = second d6")
+            lines = ["white die: 1-3 batter, 4-6 pitcher", "red dice total = row", "d20 only for splits"]
+        for i, t in enumerate(lines):
+            c.create_text(240 * s, (16 + 17 * i) * s, anchor="w", text=t, fill="white" if i < 2 else "#f2c94c", font=self.F(9, i == 0))
+        hit = (last["col"], last["row"]) if last else None
+        ub = last["use_bat"] if last else True
+        up = (not last["use_bat"]) if last else True
+        self.card_grid(c, 26, 76, batter, "BATTER", (1, 2, 3), ub, g.t[bt], hit if ub and last else None)
+        self.card_grid(c, 244, 76, pitcher, "PITCHER", (4, 5, 6), up, g.t[1 - bt], hit if up and last else None)
+        c.create_text(218 * s, 424 * s, width=int(420 * s), fill="white", font=self.F(10, True),
+                      text=last["text"] if last else "Roll the dice: click Next Batter")
 
 
 if __name__ == "__main__":

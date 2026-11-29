@@ -1,7 +1,7 @@
 # CardBall
 
 A Strat-O-Matic-style baseball simulation that runs locally in a tkinter window.
-Roll a d20 to pick the batter's or pitcher's card, then two d6 to pick a slot on that card.
+Follows the Strat-O-Matic Basic game dice: a white d6 picks the batter's (1-3) or pitcher's (4-6) card column, two red d6 pick the row (2-12), and a d20 resolves split results.
 
 ![python](https://img.shields.io/badge/python-3.9%2B-blue)
 
