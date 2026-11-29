@@ -43,5 +43,5 @@ This project was created with Claude, an AI assistant made by Anthropic, working
 
 CardBall is an independent fan project. It is not affiliated with or endorsed by Strat-O-Matic Game Company, Major League Baseball, or any team or player. "Strat-O-Matic" is a trademark of its owner and is mentioned only to describe the style of game this is inspired by. The Retrosheet data credit above applies to any season files built with build_season.py.
 
-## I love this repo so much I'm to to push to it two more times
+## I love this repo so much I'm gonna push to it two more times
 [https://www.youtube.com/embed/-Wcf64hp_54?si=lyHbBJoxAlHzhUd4](https://youtu.be/-Wcf64hp_54?si=L8y-aFtk7lSX2DnW)
